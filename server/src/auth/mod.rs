@@ -51,6 +51,8 @@ use sha2::{Digest as _, Sha256};
 use tonic::Status;
 use tracing::{debug, warn};
 
+use crate::metrics::AuthRejection;
+
 pub mod acl;
 mod authorized_store;
 mod bearer;
@@ -929,6 +931,7 @@ where
             if is_health_check_path(path) {
                 return inner.call(req).await;
             }
+            crate::metrics::mark_auth_started(&req);
 
             // Explicit `x-jj-server-commit-token` header (or `Authorization: Bearer jjscs1.*`)
             // always authenticates strictly as a read-only single-commit credential.
@@ -938,12 +941,18 @@ where
                     .ok()
                     .filter(|tok| is_commit_scoped_token(tok))
                     .map(|tok| ScrubbedToken::new(tok.to_string())),
-                Err(status) => return Ok(status.into_http()),
+                Err(status) => {
+                    crate::metrics::mark_auth_rejected(&req, AuthRejection::Malformed);
+                    return Ok(status.into_http());
+                }
             };
             if let Some(commit_tok) = commit_token_candidate {
                 let claims = match auth.commit_tokens.verify(commit_tok.as_str()) {
                     Ok(c) => c,
-                    Err(status) => return Ok(status.into_http()),
+                    Err(status) => {
+                        crate::metrics::mark_auth_rejected(&req, AuthRejection::CommitToken);
+                        return Ok(status.into_http());
+                    }
                 };
                 drop(commit_tok);
                 // The credential is valid, so the outcome, even a scope rejection, is recorded.
@@ -975,7 +984,15 @@ where
 
             let token = match extract_http_bearer_token(req.headers()) {
                 Ok(tok) => ScrubbedToken::new(tok.to_string()),
-                Err(status) => return Ok(status.into_http()),
+                Err(status) => {
+                    let reason = if req.headers().contains_key(http::header::AUTHORIZATION) {
+                        AuthRejection::Malformed
+                    } else {
+                        AuthRejection::Missing
+                    };
+                    crate::metrics::mark_auth_rejected(&req, reason);
+                    return Ok(status.into_http());
+                }
             };
 
             let auth_res = auth.authenticate_bearer_token(token.as_str()).await;
@@ -1037,7 +1054,19 @@ where
                     }
                     Ok(resp)
                 }
-                Err(status) => Ok(status.into_http()),
+                Err(status) => {
+                    let reason = match status.code() {
+                        tonic::Code::DeadlineExceeded => AuthRejection::DeadlineExceeded,
+                        tonic::Code::Unavailable => AuthRejection::VerifierUnavailable,
+                        tonic::Code::Unauthenticated => AuthRejection::Invalid,
+                        code => {
+                            debug_assert!(false, "unexpected authentication status {code:?}");
+                            AuthRejection::Invalid
+                        }
+                    };
+                    crate::metrics::mark_auth_rejected(&req, reason);
+                    Ok(status.into_http())
+                }
             }
         })
     }

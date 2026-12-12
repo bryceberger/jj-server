@@ -5035,6 +5035,27 @@ fn assert_recorded(metrics: &ServerMetrics, label: &str, expected: &[&str]) {
     assert_eq!(recorded_rpc_calls(metrics), expected, "after {label}");
 }
 
+/// The nonzero `jj_server_auth_rejections_total` samples in `metrics`, as sorted `reason=count`
+/// strings.
+fn recorded_auth_rejections(metrics: &ServerMetrics) -> Vec<String> {
+    let mut rejections: Vec<String> = metrics
+        .render_prometheus()
+        .lines()
+        .filter_map(|line| line.strip_prefix("jj_server_auth_rejections_total{reason=\""))
+        .filter_map(|rest| {
+            let (reason, count) = rest.split_once("\"} ").unwrap();
+            (count != "0").then(|| format!("{reason}={count}"))
+        })
+        .collect();
+    rejections.sort();
+    rejections
+}
+
+#[track_caller]
+fn assert_rejections(metrics: &ServerMetrics, label: &str, expected: &[&str]) {
+    assert_eq!(recorded_auth_rejections(metrics), expected, "after {label}");
+}
+
 fn commit_token_authority() -> Arc<CommitTokenAuthority> {
     Arc::new(CommitTokenAuthority::from_secret(b"0123456789abcdef0123456789abcdef", 600).unwrap())
 }
@@ -5064,7 +5085,8 @@ fn with_commit_token<T>(msg: T, token: &str) -> Request<T> {
 /// that a caller without a valid credential cannot create series or skew the latency
 /// histograms. This covers every way `ServerAuthLayer` refuses to authenticate: a missing or
 /// wrong static token, an invalid JWT, a tampered commit-scoped token, and an OIDC outage.
-/// Moving a `mark_authenticated` call above its verification would record them.
+/// Moving a `mark_authenticated` call above its verification would record them. Each refusal
+/// is counted in `jj_server_auth_rejections_total` by its reason instead.
 #[tokio::test]
 async fn unverifiable_credentials_add_no_rpc_metric_samples() {
     let key = TestSigningKey::generate_es256("metrics-invalid");
@@ -5089,6 +5111,21 @@ async fn unverifiable_credentials_add_no_rpc_metric_samples() {
         .unwrap_err();
     assert_eq!(err.code(), Code::Unauthenticated);
     assert_recorded(&metrics, "a call without credentials", &[]);
+    assert_rejections(&metrics, "a call without credentials", &["missing=1"]);
+
+    let mut basic = Request::new(ReadCommitRequest::default());
+    basic.metadata_mut().insert(
+        "authorization",
+        "Basic c3RhdGljLXNlY3JldA==".parse().unwrap(),
+    );
+    let err = backend.read_commit(basic).await.unwrap_err();
+    assert_eq!(err.code(), Code::Unauthenticated);
+    assert_recorded(&metrics, "a Basic authorization header", &[]);
+    assert_rejections(
+        &metrics,
+        "a Basic authorization header",
+        &["malformed=1", "missing=1"],
+    );
 
     let err = backend
         .read_commit(with_bearer(ReadCommitRequest::default(), "wrong-secret"))
@@ -5096,6 +5133,11 @@ async fn unverifiable_credentials_add_no_rpc_metric_samples() {
         .unwrap_err();
     assert_eq!(err.code(), Code::Unauthenticated);
     assert_recorded(&metrics, "a wrong static token", &[]);
+    assert_rejections(
+        &metrics,
+        "a wrong static token",
+        &["invalid=1", "malformed=1", "missing=1"],
+    );
 
     let expired_jwt = key.sign(&json!({
         "iss": oidc.issuer,
@@ -5109,6 +5151,11 @@ async fn unverifiable_credentials_add_no_rpc_metric_samples() {
         .unwrap_err();
     assert_eq!(err.code(), Code::Unauthenticated);
     assert_recorded(&metrics, "an expired JWT", &[]);
+    assert_rejections(
+        &metrics,
+        "an expired JWT",
+        &["invalid=2", "malformed=1", "missing=1"],
+    );
 
     let tampered_commit_token = format!("{}x", mint_commit_token(&authority));
     let err = backend
@@ -5120,6 +5167,11 @@ async fn unverifiable_credentials_add_no_rpc_metric_samples() {
         .unwrap_err();
     assert_eq!(err.code(), Code::Unauthenticated);
     assert_recorded(&metrics, "a tampered commit token", &[]);
+    assert_rejections(
+        &metrics,
+        "a tampered commit token",
+        &["commit_token=1", "invalid=2", "malformed=1", "missing=1"],
+    );
     let err = backend
         .read_commit(with_bearer(
             ReadCommitRequest::default(),
@@ -5129,6 +5181,26 @@ async fn unverifiable_credentials_add_no_rpc_metric_samples() {
         .unwrap_err();
     assert_eq!(err.code(), Code::Unauthenticated);
     assert_recorded(&metrics, "a tampered commit token as Bearer", &[]);
+    assert_rejections(
+        &metrics,
+        "a tampered commit token as Bearer",
+        &["commit_token=2", "invalid=2", "malformed=1", "missing=1"],
+    );
+
+    let mut repeated = Request::new(ReadCommitRequest::default());
+    for token in ["jjscs1.a", "jjscs1.b"] {
+        repeated
+            .metadata_mut()
+            .append(COMMIT_TOKEN_HEADER, token.parse().unwrap());
+    }
+    let err = backend.read_commit(repeated).await.unwrap_err();
+    assert_eq!(err.code(), Code::Unauthenticated);
+    assert_recorded(&metrics, "a repeated commit token header", &[]);
+    assert_rejections(
+        &metrics,
+        "a repeated commit token header",
+        &["commit_token=2", "invalid=2", "malformed=2", "missing=1"],
+    );
 
     // An unreachable verifier answers UNAVAILABLE, which is not a recorded outcome either. The
     // key is unknown to the warm JWKS cache, so verifying the token needs a refresh.
@@ -5146,10 +5218,22 @@ async fn unverifiable_credentials_add_no_rpc_metric_samples() {
         .unwrap_err();
     assert_eq!(err.code(), Code::Unavailable);
     assert_recorded(&metrics, "an OIDC outage", &[]);
+    assert_rejections(
+        &metrics,
+        "an OIDC outage",
+        &[
+            "commit_token=2",
+            "invalid=2",
+            "malformed=2",
+            "missing=1",
+            "verifier_unavailable=1",
+        ],
+    );
 }
 
 /// A call whose deadline expires while its credential is being verified must not be recorded
 /// either: `DEADLINE_EXCEEDED` from a slow verifier is not the outcome of an authenticated call.
+/// It is counted as a rejection with the reason `deadline_exceeded`.
 #[tokio::test]
 async fn verifier_timeout_adds_no_rpc_metric_samples() {
     let key = TestSigningKey::generate_es256("metrics-timeout");
@@ -5174,6 +5258,11 @@ async fn verifier_timeout_adds_no_rpc_metric_samples() {
     let err = backend.read_commit(req).await.unwrap_err();
     assert_eq!(err.code(), Code::DeadlineExceeded);
     assert_recorded(&metrics, "a verifier that outlives the deadline", &[]);
+    assert_rejections(
+        &metrics,
+        "a verifier that outlives the deadline",
+        &["deadline_exceeded=1"],
+    );
 }
 
 /// A valid credential that is not allowed to make the call (a commit-scoped token outside its
@@ -5237,6 +5326,7 @@ async fn permission_denied_for_valid_credentials_is_recorded() {
             "BackendService/WriteCommit PERMISSION_DENIED",
         ],
     );
+    assert_rejections(&metrics, "valid but restricted credentials", &[]);
 }
 
 /// Every credential `ServerAuthLayer` accepts must open the metrics gate, or its traffic
@@ -5346,6 +5436,7 @@ async fn every_accepted_credential_is_recorded() {
         expected.push("Workspaces/ReadTree UNIMPLEMENTED");
         assert_recorded(&metrics, what, &expected);
     }
+    assert_rejections(&metrics, "accepted credentials", &[]);
 
     // With no credentials configured, every call is let through and recorded.
     let (open_srv, open_metrics) = start_metered_server(ServerAuthLayer::disabled()).await;
@@ -5358,4 +5449,5 @@ async fn every_accepted_credential_is_recorded() {
         "a call with auth disabled",
         &["BackendService/ReadCommit OK"],
     );
+    assert_rejections(&open_metrics, "a call with auth disabled", &[]);
 }

@@ -30,7 +30,8 @@
 //! [`MetricsLayer`] must wrap `ResilienceLayer`. It records calls on the five JJ Server services:
 //! latency at the response headers, and the final status from the headers or the trailers
 //! (`CANCELLED` if the client goes away first). It skips health probes, unknown paths, and every
-//! call that `ServerAuthLayer` did not let through (see [`AuthGate`]). `/readyz` runs under
+//! call that `ServerAuthLayer` did not let through, which it counts by reason in
+//! `jj_server_auth_rejections_total` instead (see [`AuthGate`]). `/readyz` runs under
 //! [`crate::resilience::with_rpc_deadline`] and returns a static `200` or `503` without echoing
 //! backend errors. [`bind_and_serve_metrics`] and its variants bind TCP before returning, enable
 //! `TCP_NODELAY`, and serve HTTP/1.1 + h2c with bounded streams and
@@ -41,7 +42,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -405,6 +406,7 @@ struct ServerMetricsInner {
     rpc_duration: Family<RpcLabels, Histogram, fn() -> Histogram>,
     rpc_requests: Family<RpcCodeLabels, Counter>,
     storage_duration: Family<StorageLabels, Histogram, fn() -> Histogram>,
+    auth_rejections: Family<AuthRejectionLabels, Counter>,
     panics: Counter,
     scrape_time: Arc<ScrapeTimeState>,
     /// Renders `/metrics`: the metrics above, then [`ScrapeTimeMetrics`].
@@ -675,7 +677,8 @@ impl ServerMetrics {
         // Managed Service for Prometheus take the first sample of a new series as its baseline,
         // so the calls a lazy series counts before its first scrape would be lost, and with them
         // the first error of each kind after a restart. UNAUTHENTICATED is left out: the
-        // rejections of `ServerAuthLayer` are not recorded. The `unknown` method and the
+        // rejections of `ServerAuthLayer` are not recorded here but in
+        // `jj_server_auth_rejections_total`. The `unknown` method and the
         // histograms stay lazy, since losing their first calls changes nothing that matters.
         for (service, methods) in RECORDED_GRPC_SERVICES {
             for &method in methods {
@@ -690,6 +693,14 @@ impl ServerMetrics {
         }
         let storage_duration: Family<StorageLabels, Histogram, fn() -> Histogram> =
             Family::new_with_constructor(duration_histogram);
+        // Created at 0 for the same reason as the RPC counters: the first rejection of each kind
+        // after a restart must count.
+        let auth_rejections = Family::<AuthRejectionLabels, Counter>::default();
+        for reason in AuthRejection::ALL {
+            let _ = auth_rejections.get_or_create(&AuthRejectionLabels {
+                reason: reason.label(),
+            });
+        }
         let panics = Counter::default();
         let scrape_time = Arc::new(ScrapeTimeState::default());
         // The registry adds `_total` to counter names and a period to each help text.
@@ -720,6 +731,11 @@ impl ServerMetrics {
             storage_duration.clone(),
         );
         registry.register(
+            "jj_server_auth_rejections",
+            "Calls to the JJ Server gRPC services that did not pass authentication, by reason (missing, malformed, invalid, commit_token, verifier_unavailable, deadline_exceeded)",
+            auth_rejections.clone(),
+        );
+        registry.register(
             "jj_server_panics",
             "Total number of caught panics in gRPC request handlers",
             panics.clone(),
@@ -737,6 +753,7 @@ impl ServerMetrics {
                 rpc_duration,
                 rpc_requests,
                 storage_duration,
+                auth_rejections,
                 panics,
                 scrape_time,
                 registry,
@@ -955,6 +972,15 @@ impl ServerMetrics {
             .observe(duration.as_secs_f64());
     }
 
+    fn record_auth_rejection(&self, reason: AuthRejection) {
+        self.inner
+            .auth_rejections
+            .get_or_create(&AuthRejectionLabels {
+                reason: reason.label(),
+            })
+            .inc();
+    }
+
     fn record_rpc_completion(&self, rpc: &RpcLabels, code: tonic::Code) {
         self.inner
             .rpc_requests
@@ -1028,7 +1054,8 @@ impl ServerMetrics {
 /// status in `jj_server_rpc_requests_total{grpc_service,grpc_method,grpc_code}`. It skips gRPC
 /// health check probes, unknown gRPC/HTTP paths that bypass per-service auth, and every call that
 /// does not pass `ServerAuthLayer` (see [`AuthGate`]), so readiness polling and callers without
-/// a valid credential cannot add samples.
+/// a valid credential cannot add RPC samples or create series. It counts the calls that
+/// `ServerAuthLayer` refuses in the fixed series of `jj_server_auth_rejections_total`.
 ///
 /// The latency covers time until the response headers, also for server-streaming RPCs (such as
 /// `ReadFile`). The status comes from the response headers for trailers-only responses and from
@@ -1067,27 +1094,144 @@ pub struct MetricsService<S> {
 
 /// Request extension that [`MetricsLayer`] adds to each call it may record. `ServerAuthLayer`
 /// opens it, through [`mark_authenticated`], once the call's credential is valid (or at once
-/// with auth disabled), and [`MetricsLayer`] records only calls whose gate is open. So nothing a
-/// caller without a valid credential can cause is recorded: no failed authentication
-/// (`UNAUTHENTICATED`, or `DEADLINE_EXCEEDED` and `UNAVAILABLE` from a token verifier), no
-/// deadline that expires before or during authentication, and no call cancelled before
-/// authentication finished. A `PERMISSION_DENIED` for a valid but restricted credential is
-/// recorded.
+/// with auth disabled), and [`MetricsLayer`] records only calls whose gate is open in the RPC
+/// metrics. So nothing a caller without a valid credential can cause reaches them: no failed
+/// authentication (`UNAUTHENTICATED`, or `DEADLINE_EXCEEDED` and `UNAVAILABLE` from a token
+/// verifier), no deadline that expires before or during authentication, and no call cancelled
+/// before authentication finished. A `PERMISSION_DENIED` for a valid but restricted credential
+/// is recorded.
+///
+/// A call that does not pass is counted only in `jj_server_auth_rejections_total`: by the
+/// [`AuthRejection`] that `ServerAuthLayer` sets through [`mark_auth_rejected`], or as
+/// [`AuthRejection::DeadlineExceeded`] when it ends in `DEADLINE_EXCEEDED` while
+/// `ServerAuthLayer` is verifying its credential (see [`mark_auth_started`]). A call that never
+/// reached `ServerAuthLayer`, such as one that arrived with its deadline already expired, is not
+/// counted, and neither is one cancelled or failed by a panic during authentication.
 #[derive(Clone, Debug, Default)]
-pub struct AuthGate(Arc<AtomicBool>);
+pub struct AuthGate(Arc<AtomicU8>);
+
+/// [`AuthGate`] state before `ServerAuthLayer` sees the call. A rejection stores its
+/// [`AuthRejection`], whose values start after these states.
+const GATE_PENDING: u8 = 0;
+/// [`AuthGate`] state while `ServerAuthLayer` verifies the call's credential.
+const GATE_VERIFYING: u8 = 1;
+/// [`AuthGate`] state of a call that passed authentication.
+const GATE_OPEN: u8 = 2;
 
 impl AuthGate {
     fn is_open(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.load(Ordering::Acquire) == GATE_OPEN
+    }
+
+    fn is_verifying(&self) -> bool {
+        self.0.load(Ordering::Acquire) == GATE_VERIFYING
+    }
+
+    /// Moves the gate from a state before the decision to `to`; a decided gate keeps its state.
+    fn decide(&self, to: u8) {
+        for from in [GATE_PENDING, GATE_VERIFYING] {
+            if self
+                .0
+                .compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+
+    fn rejection(&self) -> Option<AuthRejection> {
+        let state = self.0.load(Ordering::Acquire);
+        AuthRejection::ALL
+            .into_iter()
+            .find(|reason| *reason as u8 == state)
     }
 }
 
-/// Opens the [`AuthGate`] of `req`, if [`MetricsLayer`] gave it one. `ServerAuthLayer` calls it
-/// once a request's credential is valid, or for every request with auth disabled.
+/// Records on the [`AuthGate`] of `req`, if [`MetricsLayer`] gave it one, that `ServerAuthLayer`
+/// has started to authenticate the call, so that a deadline that expires from now on counts as
+/// [`AuthRejection::DeadlineExceeded`].
+pub fn mark_auth_started<B>(req: &http::Request<B>) {
+    if let Some(gate) = req.extensions().get::<AuthGate>() {
+        let _ = gate.0.compare_exchange(
+            GATE_PENDING,
+            GATE_VERIFYING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+}
+
+/// Opens the [`AuthGate`] of `req`, if [`MetricsLayer`] gave it one and it is not decided yet.
+/// `ServerAuthLayer` calls it once a request's credential is valid, or for every request with
+/// auth disabled.
 pub fn mark_authenticated<B>(req: &http::Request<B>) {
     if let Some(gate) = req.extensions().get::<AuthGate>() {
-        gate.0.store(true, Ordering::Release);
+        gate.decide(GATE_OPEN);
     }
+}
+
+/// Records on the [`AuthGate`] of `req`, if it has one and it is not decided yet, why
+/// `ServerAuthLayer` refused the call.
+pub fn mark_auth_rejected<B>(req: &http::Request<B>, reason: AuthRejection) {
+    if let Some(gate) = req.extensions().get::<AuthGate>() {
+        gate.decide(reason as u8);
+    }
+}
+
+/// Why a call did not pass `ServerAuthLayer`: the `reason` label of
+/// `jj_server_auth_rejections_total`. [`AuthGate`] stores it as its `u8` value, so the values
+/// start after the gate's own states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AuthRejection {
+    /// No credential: neither an `authorization` header nor a commit-token header.
+    Missing = GATE_OPEN + 1,
+    /// A credential header that cannot be parsed: not ASCII, repeated, not `Bearer <token>`, an
+    /// empty, oversized or non-printable token, or a malformed commit-token header.
+    Malformed,
+    /// A bearer token that no verifier accepts: a wrong static token, an invalid or expired JWT,
+    /// or a token that Kubernetes `TokenReview` rejects.
+    Invalid,
+    /// A commit-scoped token that fails verification, such as a bad signature or an expired
+    /// token.
+    CommitToken,
+    /// A token verifier (OIDC discovery or JWKS, or Kubernetes `TokenReview`) could not be
+    /// reached, so the call failed with `UNAVAILABLE`.
+    VerifierUnavailable,
+    /// The call's deadline expired while `ServerAuthLayer` was verifying its credential.
+    DeadlineExceeded,
+}
+
+impl AuthRejection {
+    const ALL: [Self; 6] = [
+        Self::Missing,
+        Self::Malformed,
+        Self::Invalid,
+        Self::CommitToken,
+        Self::VerifierUnavailable,
+        Self::DeadlineExceeded,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Malformed => "malformed",
+            Self::Invalid => "invalid",
+            Self::CommitToken => "commit_token",
+            Self::VerifierUnavailable => "verifier_unavailable",
+            Self::DeadlineExceeded => "deadline_exceeded",
+        }
+    }
+}
+
+// An `AuthGate` state must never read as a rejection.
+const _: () = assert!(AuthRejection::Missing as u8 > GATE_OPEN);
+
+/// Labels of `jj_server_auth_rejections_total`.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct AuthRejectionLabels {
+    reason: &'static str,
 }
 
 /// Labels of `jj_server_rpc_duration_seconds`.
@@ -1182,7 +1326,8 @@ fn grpc_status_of(headers: &http::HeaderMap) -> Option<tonic::Code> {
 
 /// Records one RPC: its latency once the response headers are ready, and its final status once
 /// known. If it is dropped before that, the call was cancelled: it records the latency so far
-/// and the code `CANCELLED`. It records nothing while its [`AuthGate`] is closed.
+/// and the code `CANCELLED`. It records the RPC only if its [`AuthGate`] is open, and otherwise
+/// counts the call as an authentication rejection if the gate says why (see [`AuthGate`]).
 struct RpcCallGuard {
     metrics: ServerMetrics,
     rpc: RpcLabels,
@@ -1214,9 +1359,19 @@ impl RpcCallGuard {
 
     fn complete(&mut self, code: tonic::Code) {
         self.record_duration();
-        if !self.completed && self.gate.is_open() {
+        if self.completed {
+            return;
+        }
+        if self.gate.is_open() {
             self.completed = true;
             self.metrics.record_rpc_completion(&self.rpc, code);
+        } else if let Some(reason) = self.gate.rejection() {
+            self.completed = true;
+            self.metrics.record_auth_rejection(reason);
+        } else if self.gate.is_verifying() && code == tonic::Code::DeadlineExceeded {
+            self.completed = true;
+            self.metrics
+                .record_auth_rejection(AuthRejection::DeadlineExceeded);
         }
     }
 }
@@ -1960,6 +2115,88 @@ mod tests {
                 && nonzero_rpc_requests(&prom).is_empty(),
             "calls that did not pass authentication must not be recorded:\n{prom}"
         );
+        // Neither call reached `ServerAuthLayer`, so neither is an authentication rejection.
+        assert_eq!(
+            auth_rejection_counts(&prom),
+            [
+                ("commit_token", 0.0),
+                ("deadline_exceeded", 0.0),
+                ("invalid", 0.0),
+                ("malformed", 0.0),
+                ("missing", 0.0),
+                ("verifier_unavailable", 0.0),
+            ]
+        );
+    }
+
+    /// The `jj_server_auth_rejections_total` samples in `prom`, sorted by reason.
+    fn auth_rejection_counts(prom: &str) -> Vec<(&str, f64)> {
+        let mut counts: Vec<(&str, f64)> = prom
+            .lines()
+            .filter_map(|line| line.strip_prefix("jj_server_auth_rejections_total{reason=\""))
+            .map(|rest| {
+                let (reason, value) = rest.split_once("\"} ").unwrap();
+                (reason, value.parse().unwrap())
+            })
+            .collect();
+        counts.sort_by(|a, b| a.0.cmp(b.0));
+        counts
+    }
+
+    #[test]
+    fn auth_rejections_count_each_reason_once_and_not_authenticated_calls() {
+        let metrics = ServerMetrics::new();
+        for reason in AuthRejection::ALL {
+            let gate = AuthGate::default();
+            let mut req = http::Request::new(());
+            req.extensions_mut().insert(gate.clone());
+            mark_auth_started(&req);
+            mark_auth_rejected(&req, reason);
+            // A later rejection or authentication does not change the outcome.
+            mark_auth_rejected(&req, AuthRejection::Missing);
+            mark_authenticated(&req);
+            let mut guard = RpcCallGuard::new(metrics.clone(), READ_COMMIT, gate);
+            guard.complete(tonic::Code::Unauthenticated);
+            drop(guard);
+        }
+        // A deadline that expires while the credential is verified counts once.
+        let gate = AuthGate::default();
+        let mut req = http::Request::new(());
+        req.extensions_mut().insert(gate.clone());
+        mark_auth_started(&req);
+        let mut guard = RpcCallGuard::new(metrics.clone(), READ_COMMIT, gate);
+        guard.complete(tonic::Code::DeadlineExceeded);
+        drop(guard);
+        // An authenticated call that misses its deadline is an RPC outcome, not a rejection.
+        let mut guard = RpcCallGuard::new(metrics.clone(), READ_COMMIT, open_gate());
+        guard.complete(tonic::Code::DeadlineExceeded);
+        drop(guard);
+        let prom = metrics.render_prometheus();
+        assert_eq!(
+            auth_rejection_counts(&prom),
+            [
+                ("commit_token", 1.0),
+                ("deadline_exceeded", 2.0),
+                ("invalid", 1.0),
+                ("malformed", 1.0),
+                ("missing", 1.0),
+                ("verifier_unavailable", 1.0),
+            ]
+        );
+        assert_eq!(
+            nonzero_rpc_requests(&prom).len(),
+            1,
+            "only the authenticated call is an RPC sample:\n{prom}"
+        );
+        assert_eq!(
+            ServerMetrics::new()
+                .render_prometheus()
+                .lines()
+                .filter(|line| line.starts_with("jj_server_auth_rejections_total{"))
+                .count(),
+            6,
+            "every reason must have a series from startup"
+        );
     }
 
     #[test]
@@ -2533,6 +2770,8 @@ jj_server_commits_total 0
 jj_server_active_workspaces 0
 # HELP jj_server_rpc_requests_total Finished authenticated JJ Server gRPC requests, by service, method, and final gRPC status code (CANCELLED when the client goes away first; excludes health probes, unknown paths, and calls that did not pass authentication, such as UNAUTHENTICATED rejections and requests whose deadline expired before it).
 # TYPE jj_server_rpc_requests_total counter
+# HELP jj_server_auth_rejections_total Calls to the JJ Server gRPC services that did not pass authentication, by reason (missing, malformed, invalid, commit_token, verifier_unavailable, deadline_exceeded).
+# TYPE jj_server_auth_rejections_total counter
 # HELP jj_server_panics_total Total number of caught panics in gRPC request handlers.
 # TYPE jj_server_panics_total counter
 jj_server_panics_total 0
@@ -2581,10 +2820,25 @@ jj_server_blob_visibility_lag_retries_total 0
 jj_server_blob_singleflight_coalesced_total 0
 "#;
         let prom = ServerMetrics::new().render_prometheus();
+        // The series of a `Family` come in no fixed order, so they are checked apart.
         let (requests, rest): (Vec<&str>, Vec<&str>) = prom
             .split_inclusive('\n')
             .partition(|line| line.starts_with("jj_server_rpc_requests_total{"));
+        let (mut rejections, rest): (Vec<&str>, Vec<&str>) = rest
+            .into_iter()
+            .partition(|line| line.starts_with("jj_server_auth_rejections_total{"));
         assert_eq!(rest.concat(), expected);
+        rejections.sort_unstable();
+        assert_eq!(
+            rejections.concat(),
+            r#"jj_server_auth_rejections_total{reason="commit_token"} 0
+jj_server_auth_rejections_total{reason="deadline_exceeded"} 0
+jj_server_auth_rejections_total{reason="invalid"} 0
+jj_server_auth_rejections_total{reason="malformed"} 0
+jj_server_auth_rejections_total{reason="missing"} 0
+jj_server_auth_rejections_total{reason="verifier_unavailable"} 0
+"#
+        );
 
         let methods: usize = RECORDED_GRPC_SERVICES.iter().map(|(_, m)| m.len()).sum();
         let codes: BTreeSet<&str> = precreated_grpc_codes().map(grpc_code_label).collect();
